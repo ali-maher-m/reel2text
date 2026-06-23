@@ -1,0 +1,26 @@
+# reel2text output (one folder is created per reel in the working directory)
+reel_*/
+reel2text_selftest_*/
+
+# media / intermediates that should never be committed
+*.mp4
+*.mkv
+*.wav
+*.aiff
+*.m4a
+*.info.json
+*.srt
+*.log
+
+# downloaded models / caches
+*.bin
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# editor / misc
+.vscode/
+.idea/
+*.swp

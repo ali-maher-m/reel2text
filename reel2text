@@ -1,0 +1,536 @@
+#!/usr/bin/env bash
+#
+# reel2text — turn an Instagram Reel into LLM-readable text.
+#
+#   reel2text <instagram-reel-url>     download + transcribe + sample keyframes
+#   reel2text --selftest               run the pipeline on a generated clip (no Instagram)
+#   reel2text --help | --version
+#
+# Output: one timestamped folder per reel containing transcript.txt + frames/
+# (+ llm_context.md, metadata.txt, video.mp4).
+#
+# Stages:  yt-dlp (download)  ->  WhisperKit CLI (transcribe)  ->  ffmpeg (keyframes)
+# Fallbacks: extractor-broken -> yt-dlp nightly; WhisperKit fails -> whisper.cpp;
+#            no audio -> skip transcription; scene detect <=1 -> fixed-interval frames.
+#
+# Targets macOS / bash 3.2.  See README.md for one-time setup (Safari login + Full Disk Access).
+
+set -uo pipefail
+
+VERSION="1.0.0"
+
+# ---- config (override via environment) --------------------------------------
+MODEL="${REEL2TEXT_MODEL:-large-v3-v20240930_turbo}"   # WhisperKit model variant
+LANG_OPT="${REEL2TEXT_LANG:-}"                          # e.g. en, es; empty = auto-detect
+THRESH="${REEL2TEXT_SCENE_THRESHOLD:-0.4}"             # ffmpeg scene-change sensitivity 0..1
+MAX_FRAMES="${REEL2TEXT_MAX_FRAMES:-25}"               # cap on keyframes
+KEEP_VIDEO="${REEL2TEXT_KEEP_VIDEO:-1}"               # 1 keep video.mp4, 0 delete
+COOKIES_BROWSER="${REEL2TEXT_COOKIES_BROWSER:-safari}" # browser for --cookies-from-browser
+COOKIES_FILE="${REEL2TEXT_COOKIES_FILE:-}"            # path to a Netscape cookies.txt (overrides browser)
+OUT_BASE="${REEL2TEXT_OUT:-$PWD}"                      # where the reel folder is created
+
+PY="$(command -v python3 || true)"
+
+# ---- pretty logging ---------------------------------------------------------
+if [ -t 1 ]; then
+  C_B=$'\033[1m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_D=$'\033[2m'; C_0=$'\033[0m'
+else
+  C_B=''; C_G=''; C_Y=''; C_R=''; C_D=''; C_0=''
+fi
+log()  { printf '%s==>%s %s\n' "$C_B" "$C_0" "$*"; }
+ok()   { printf '%s  ✓%s %s\n' "$C_G" "$C_0" "$*"; }
+warn() { printf '%s  !%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+err()  { printf '%s  ✗%s %s\n' "$C_R" "$C_0" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+usage() {
+  cat <<EOF
+${C_B}reel2text${C_0} $VERSION — Instagram Reel -> LLM-readable text
+
+USAGE
+  reel2text <instagram-reel-url>
+  reel2text --selftest        # verify the pipeline locally (no Instagram needed)
+  reel2text --help | --version
+
+OUTPUT (one folder per reel, created in \$REEL2TEXT_OUT or the current dir)
+  transcript.txt              spoken audio (WhisperKit; whisper.cpp fallback)
+  transcript_timestamped.txt  same, with [mm:ss] segment times (when available)
+  frames/                     sampled keyframes; filename embeds the source time
+  llm_context.md              transcript + frame index + metadata in one file
+  metadata.txt                url / uploader / caption / stats
+  video.mp4                   the downloaded reel (REEL2TEXT_KEEP_VIDEO=0 to drop)
+
+ONE-TIME SETUP
+  1. Log into Instagram in Safari.
+  2. Grant Full Disk Access to your terminal app (System Settings ->
+     Privacy & Security -> Full Disk Access) so yt-dlp can read Safari cookies.
+
+ENVIRONMENT
+  REEL2TEXT_MODEL=$MODEL
+  REEL2TEXT_LANG (auto)        REEL2TEXT_MAX_FRAMES=$MAX_FRAMES
+  REEL2TEXT_SCENE_THRESHOLD=$THRESH   REEL2TEXT_KEEP_VIDEO=$KEEP_VIDEO
+  REEL2TEXT_COOKIES_BROWSER=$COOKIES_BROWSER   REEL2TEXT_COOKIES_FILE (Netscape cookies.txt)
+  REEL2TEXT_OUT (current dir)
+EOF
+}
+
+# ---- tool checks / bootstrap ------------------------------------------------
+need_ffmpeg() {
+  command -v ffmpeg  >/dev/null 2>&1 || die "ffmpeg not found (brew install ffmpeg)."
+  command -v ffprobe >/dev/null 2>&1 || die "ffprobe not found (brew install ffmpeg)."
+}
+
+YTDLP=""
+ensure_ytdlp() {
+  if command -v yt-dlp >/dev/null 2>&1; then YTDLP="$(command -v yt-dlp)"; return 0; fi
+  if [ -x "$HOME/.local/bin/yt-dlp" ]; then YTDLP="$HOME/.local/bin/yt-dlp"; return 0; fi
+  log "yt-dlp not found — installing the standalone binary to ~/.local/bin …"
+  mkdir -p "$HOME/.local/bin"
+  if curl -fL --progress-bar -o "$HOME/.local/bin/yt-dlp" \
+       "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"; then
+    chmod +x "$HOME/.local/bin/yt-dlp"
+    YTDLP="$HOME/.local/bin/yt-dlp"
+    ok "Installed yt-dlp ($("$YTDLP" --version 2>/dev/null))"
+  else
+    die "Could not download yt-dlp. Install it manually: brew install yt-dlp"
+  fi
+}
+
+# ---- guidance messages ------------------------------------------------------
+login_help() {
+  cat >&2 <<EOF
+${C_Y}Instagram blocked the download (login wall or rate limit).${C_0}
+  • Make sure you are logged into Instagram in ${C_B}Safari${C_0}.
+  • Grant ${C_B}Full Disk Access${C_0} to your terminal app so yt-dlp can read Safari cookies:
+      System Settings -> Privacy & Security -> Full Disk Access -> add your terminal.
+  • Or use an exported cookies file:
+      REEL2TEXT_COOKIES_FILE=~/instagram_cookies.txt reel2text <url>
+  • Wait a few minutes if you have been rate-limited, then retry.
+EOF
+}
+cookie_help() {
+  cat >&2 <<EOF
+${C_Y}yt-dlp could not read browser cookies.${C_0}
+  • Safari needs ${C_B}Full Disk Access${C_0} for your terminal app:
+      System Settings -> Privacy & Security -> Full Disk Access -> add your terminal, then restart it.
+  • Chrome/Arc cookies cannot be decrypted on macOS in 2026 — use Safari, or export a cookies.txt:
+      install the "Get cookies.txt LOCALLY" extension, export instagram.com, then:
+      REEL2TEXT_COOKIES_FILE=~/instagram_cookies.txt reel2text <url>
+EOF
+}
+
+# ---- stage 1: download ------------------------------------------------------
+build_cookie_args() {
+  cookie_args=()
+  if [ -n "$COOKIES_FILE" ]; then
+    [ -f "$COOKIES_FILE" ] || die "REEL2TEXT_COOKIES_FILE not found: $COOKIES_FILE"
+    cookie_args=(--cookies "$COOKIES_FILE")
+  else
+    cookie_args=(--cookies-from-browser "$COOKIES_BROWSER")
+  fi
+}
+
+do_download() {
+  "$YTDLP" "${cookie_args[@]}" \
+    -f "bv*+ba/b" --merge-output-format mp4 --no-playlist \
+    --sleep-requests 2 --retries 5 --write-info-json \
+    -o "$outdir/video.%(ext)s" "$url" 2>&1 | tee "$dl_log"
+  return "${PIPESTATUS[0]}"
+}
+
+download_reel() {
+  dl_log="$outdir/dl.log"
+  build_cookie_args
+  if [ -n "$COOKIES_FILE" ]; then log "Downloading via yt-dlp (cookies file)…"
+  else log "Downloading via yt-dlp (cookies from $COOKIES_BROWSER)…"; fi
+
+  do_download
+  local rc=$?
+
+  if [ "$rc" -ne 0 ]; then
+    # extractor stale? -> try nightly, retry once (but not if it's clearly a login wall)
+    if grep -qiE 'no csrf token|unable to extract (additional|shared|video|metadata|data)|unsupported url|unable to download (webpage|api|json)' "$dl_log" \
+       && ! grep -qiE 'login required|rate-limit|content is not available|locked behind the login' "$dl_log"; then
+      warn "Instagram extractor looks stale — updating yt-dlp to nightly and retrying once…"
+      "$YTDLP" --update-to nightly >/dev/null 2>&1 || warn "(this yt-dlp build can't self-update; retrying as-is)"
+      do_download; rc=$?
+    fi
+  fi
+
+  # classify blocking errors regardless of rc
+  if grep -qiE 'could not copy .*cookie|unable to (load|read|open).*cookie|cookies\.binarycookies|operation not permitted' "$dl_log"; then
+    cookie_help; die "Could not read cookies — see guidance above."
+  fi
+  if grep -qiE 'login required|rate-limit|requested content is not available|locked behind the login|login_required|this account is private|content isn.t available' "$dl_log"; then
+    login_help; die "Instagram requires login / is rate-limiting — see guidance above."
+  fi
+
+  # locate the produced media file
+  video="$(ls "$outdir"/video.* 2>/dev/null | grep -viE '\.(info\.json|description|live_chat\.json)$' | head -1 || true)"
+  if [ -z "$video" ] || [ ! -s "$video" ]; then
+    [ -f "$dl_log" ] && { warn "yt-dlp output (tail):"; tail -n 15 "$dl_log" >&2; }
+    login_help
+    die "Download failed — no video produced."
+  fi
+  ok "Downloaded $(basename "$video")"
+}
+
+# ---- stage 2: audio + transcription ----------------------------------------
+NO_AUDIO=0
+extract_audio() {
+  local has_audio
+  has_audio="$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$video" 2>/dev/null | head -1 || true)"
+  if [ -z "$has_audio" ]; then
+    warn "This reel has no audio track — skipping transcription."
+    printf '(no audio track in this reel)\n' > "$outdir/transcript.txt"
+    NO_AUDIO=1
+    return 0
+  fi
+  wav="$outdir/audio.wav"
+  log "Extracting audio (16 kHz mono)…"
+  if ffmpeg -nostdin -y -i "$video" -vn -ac 1 -ar 16000 -c:a pcm_s16le "$wav" >/dev/null 2>&1 && [ -s "$wav" ]; then
+    ok "Audio extracted"
+  else
+    warn "Audio extraction failed; feeding the video to the transcriber directly."
+    wav="$video"
+  fi
+}
+
+# parse a WhisperKit --report dir (json or srt) into transcript.txt (+timestamped)
+parse_wk_report() {
+  local rdir="$1"
+  [ -n "$PY" ] || { sed -E 's/\x1b\[[0-9;]*m//g' "$rdir/stdout.txt" 2>/dev/null | sed '/^[[:space:]]*$/d' > "$outdir/transcript.txt"; [ -s "$outdir/transcript.txt" ]; return $?; }
+  "$PY" - "$rdir" "$outdir" <<'PYEOF'
+import sys, os, glob, json, re
+rdir, outdir = sys.argv[1], sys.argv[2]
+text, segs = "", []   # segs = list of (start, end, text)
+
+for f in sorted(glob.glob(os.path.join(rdir, "*.json"))):
+    try: d = json.load(open(f))
+    except Exception: continue
+    if isinstance(d, list) and d:
+        d = d[0] if isinstance(d[0], dict) else {}
+    if not isinstance(d, dict): continue
+    if d.get("text"): text = str(d["text"]).strip()
+    for s in (d.get("segments") or []):
+        if not isinstance(s, dict): continue
+        t = re.sub(r"<\|[^|]*\|>", "", (s.get("text") or "")).strip()  # drop WhisperKit special tokens
+        if t: segs.append((s.get("start"), s.get("end"), t))
+    if text or segs: break
+
+if not text and not segs:   # fall back to any .srt the CLI may have written
+    for f in sorted(glob.glob(os.path.join(rdir, "*.srt"))):
+        blocks = re.split(r"\n\s*\n", open(f, errors="ignore").read().strip())
+        for b in blocks:
+            lines = [x for x in b.splitlines() if x.strip()]
+            if len(lines) >= 2 and "-->" in lines[1]:
+                a, c = [p.strip() for p in lines[1].split("-->")]
+                def to_s(ts):
+                    ts = ts.replace(",", "."); h, m, s = ts.split(":")
+                    return int(h)*3600 + int(m)*60 + float(s)
+                segs.append((to_s(a), to_s(c), " ".join(lines[2:])))
+        if segs: break
+
+if not text and segs:
+    text = " ".join(t for _, _, t in segs)
+text = re.sub(r"\s+", " ", text).strip()
+if not text:
+    sys.exit(1)
+
+open(os.path.join(outdir, "transcript.txt"), "w").write(text + "\n")
+if segs:
+    def fmt(x):
+        try: x = float(x)
+        except Exception: return "??:??"
+        return f"{int(x//60):02d}:{x%60:05.2f}"
+    with open(os.path.join(outdir, "transcript_timestamped.txt"), "w") as w:
+        for s, e, t in segs:
+            w.write(f"[{fmt(s)} -> {fmt(e)}] {t.strip()}\n")
+sys.exit(0)
+PYEOF
+}
+
+transcribe_whispercpp() {
+  warn "Falling back to whisper.cpp…"
+  local bin=""
+  for c in whisper-cli whisper-cpp; do command -v "$c" >/dev/null 2>&1 && { bin="$c"; break; }; done
+  if [ -z "$bin" ]; then
+    if command -v brew >/dev/null 2>&1; then
+      log "Installing whisper-cpp via Homebrew (one time)…"
+      brew install whisper-cpp >/dev/null 2>&1 || true
+      for c in whisper-cli whisper-cpp; do command -v "$c" >/dev/null 2>&1 && { bin="$c"; break; }; done
+    fi
+  fi
+  [ -n "$bin" ] || { printf '(transcription unavailable: no working transcriber)\n' > "$outdir/transcript.txt"; warn "whisper.cpp not available."; return 1; }
+
+  local mdir="$HOME/.cache/whisper.cpp" mfile
+  mfile="$mdir/ggml-large-v3-turbo.bin"
+  mkdir -p "$mdir"
+  if [ ! -s "$mfile" ]; then
+    log "Downloading whisper.cpp model (one time, ~1.5 GB)…"
+    curl -fL --progress-bar -o "$mfile" \
+      "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin" \
+      || { warn "Model download failed."; printf '(transcription unavailable: model download failed)\n' > "$outdir/transcript.txt"; return 1; }
+  fi
+  if "$bin" -m "$mfile" -f "$wav" -otxt -of "$outdir/transcript" >/dev/null 2>&1 && [ -s "$outdir/transcript.txt" ]; then
+    ok "Transcribed (whisper.cpp)"
+    return 0
+  fi
+  warn "whisper.cpp transcription failed."
+  printf '(transcription failed)\n' > "$outdir/transcript.txt"
+  return 1
+}
+
+run_whisperkit() {  # $1 = model variant; writes transcript.txt on success, returns 0/1
+  local model="$1" rdir; rdir="$(mktemp -d)"
+  local lang_args=(); [ -n "$LANG_OPT" ] && lang_args=(--language "$LANG_OPT")
+  if whisperkit-cli transcribe --audio-path "$wav" --model "$model" \
+        ${lang_args[@]+"${lang_args[@]}"} \
+        --report --report-path "$rdir" > "$rdir/stdout.txt" 2> "$rdir/stderr.txt" \
+     && parse_wk_report "$rdir"; then
+    rm -rf "$rdir"; return 0
+  fi
+  [ -f "$rdir/stderr.txt" ] && { warn "WhisperKit ($model) failed (stderr tail):"; tail -n 6 "$rdir/stderr.txt" >&2; }
+  rm -rf "$rdir"; return 1
+}
+
+transcribe() {
+  [ "$NO_AUDIO" = "1" ] && return 0
+  if ! command -v whisperkit-cli >/dev/null 2>&1; then
+    warn "whisperkit-cli not found — using whisper.cpp."
+    transcribe_whispercpp || true
+    return 0
+  fi
+  log "Transcribing with WhisperKit (model: $MODEL)…"
+  if run_whisperkit "$MODEL"; then ok "Transcribed (WhisperKit)"; return 0; fi
+  if [ "$MODEL" != "base" ]; then
+    warn "Retrying transcription with the smaller 'base' model…"
+    if run_whisperkit base; then ok "Transcribed (WhisperKit, base model)"; return 0; fi
+  fi
+  transcribe_whispercpp || true
+}
+
+# ---- stage 3: keyframes -----------------------------------------------------
+FRAME_COUNT=0
+finalize_frames() {  # $1 = showinfo log ; prints kept count
+  "$PY" - "$outdir/frames" "$1" "$MAX_FRAMES" <<'PYEOF'
+import sys, os, glob, re
+fdir, logf, maxf = sys.argv[1], sys.argv[2], int(sys.argv[3])
+times = [float(x) for x in re.findall(r'pts_time:([0-9.]+)', open(logf, errors="ignore").read())] if os.path.exists(logf) else []
+tmp = sorted(glob.glob(os.path.join(fdir, "_tmp_*.jpg")))
+n = len(tmp)
+if n == 0:
+    print(0); sys.exit(0)
+pairs = [(tmp[i], times[i] if i < len(times) else None) for i in range(n)]
+if n > maxf and maxf > 0:                      # keep an evenly-spaced subset
+    if maxf == 1:
+        idx = [n // 2]
+    else:
+        idx = sorted(set(round(i * (n - 1) / (maxf - 1)) for i in range(maxf)))
+    keep = set(idx)
+    drop = [p[0] for i, p in enumerate(pairs) if i not in keep]
+    for f in drop:
+        try: os.remove(f)
+        except OSError: pass
+    pairs = [p for i, p in enumerate(pairs) if i in keep]
+for j, (f, t) in enumerate(pairs, start=1):
+    sec = ("%.2f" % t) if t is not None else "NA"
+    os.replace(f, os.path.join(fdir, "frame_%02d_t%ss.jpg" % (j, sec)))
+print(len(pairs))
+PYEOF
+}
+
+extract_frames() {
+  log "Extracting keyframes (scene>$THRESH, max $MAX_FRAMES)…"
+  local slog="$outdir/scene.log"
+  local dur min_needed n fps
+  dur="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$video" 2>/dev/null || echo 0)"
+  rm -f "$outdir"/frames/_tmp_*.jpg "$outdir"/frames/frame_*.jpg
+
+  # scene-change pass: always keep the first frame (eq(n,0)); drop near-duplicates (mpdecimate)
+  ffmpeg -nostdin -y -i "$video" \
+    -vf "select='eq(n,0)+gt(scene,$THRESH)',mpdecimate=hi=64:lo=64:frac=0.5,scale='min(720,iw)':-2,showinfo" \
+    -fps_mode vfr -q:v 4 "$outdir/frames/_tmp_%04d.jpg" >/dev/null 2>"$slog" || true
+  n="$(ls "$outdir"/frames/_tmp_*.jpg 2>/dev/null | wc -l | tr -d ' ')"
+
+  # want roughly >=1 frame / 20s (floor 3); if scene detection is sparser, sample at a fixed interval
+  min_needed="$(awk -v d="$dur" 'BEGIN{ m=d/20; if(m<3)m=3; printf "%d", (m>int(m))?int(m)+1:int(m) }')"
+  if [ "${n:-0}" -lt "$min_needed" ]; then
+    warn "Scene detection sparse (${n:-0} frame(s)) — switching to fixed-interval sampling."
+    rm -f "$outdir"/frames/_tmp_*.jpg
+    fps="$(awk -v m="$MAX_FRAMES" -v d="$dur" 'BEGIN{ if (d+0>0) printf "%.5f", m/d; else print "0.5" }')"
+    ffmpeg -nostdin -y -i "$video" \
+      -vf "fps=$fps,scale='min(720,iw)':-2,showinfo" \
+      -q:v 4 "$outdir/frames/_tmp_%04d.jpg" >/dev/null 2>"$slog" || true
+  fi
+
+  local count
+  if [ -n "$PY" ]; then
+    count="$(finalize_frames "$slog")"
+  else
+    count=0
+    for f in "$outdir"/frames/_tmp_*.jpg; do
+      [ -e "$f" ] || continue
+      count=$((count + 1))
+      mv "$f" "$(printf '%s/frames/frame_%02d.jpg' "$outdir" "$count")"
+    done
+  fi
+  rm -f "$slog"
+  FRAME_COUNT="${count:-0}"
+  if [ "$FRAME_COUNT" -ge 1 ]; then ok "Extracted $FRAME_COUNT keyframe(s)"; else warn "No keyframes extracted."; fi
+}
+
+# ---- stage 4: assemble outputs ---------------------------------------------
+write_outputs() {
+  local info="$outdir/video.info.json"
+  if [ -n "$PY" ]; then
+    "$PY" - "$outdir" "$url" "$info" <<'PYEOF'
+import sys, os, json, glob, re
+outdir, url, info = sys.argv[1], sys.argv[2], sys.argv[3]
+meta = {}
+if os.path.exists(info):
+    try: meta = json.load(open(info))
+    except Exception: meta = {}
+def g(*ks):
+    for k in ks:
+        v = meta.get(k)
+        if v not in (None, "", []): return v
+    return ""
+webpage = g("webpage_url") or url
+rows = ["URL: %s" % webpage]
+for label, val in [("Uploader", g("uploader", "uploader_id", "channel")),
+                   ("Title",    g("title", "fulltitle")),
+                   ("Upload date", g("upload_date")),
+                   ("Duration", (str(g("duration")) + " s") if g("duration") else "")]:
+    if val: rows.append("%s: %s" % (label, val))
+stats = []
+for n, k in [("views", "view_count"), ("plays", "play_count"),
+             ("likes", "like_count"), ("comments", "comment_count")]:
+    if g(k): stats.append("%s %s" % (g(k), n))
+if stats: rows.append("Stats: " + ", ".join(stats))
+desc = g("description")
+meta_txt = "\n".join(rows)
+if desc: meta_txt += "\n\nCaption / description:\n" + desc
+open(os.path.join(outdir, "metadata.txt"), "w").write(meta_txt + "\n")
+
+tpath = os.path.join(outdir, "transcript.txt")
+transcript = open(tpath).read().strip() if os.path.exists(tpath) else "(no transcript)"
+frames = sorted(glob.glob(os.path.join(outdir, "frames", "frame_*.jpg")))
+def ft(f):
+    m = re.search(r'_t([0-9.]+)s', os.path.basename(f)); return (m.group(1) + "s") if m else "?"
+
+md = ["# Instagram reel -> text", "", "Source: %s" % webpage, "",
+      "## Metadata", "", "```", meta_txt.strip(), "```", "",
+      "## Transcript (spoken audio)", "", transcript, ""]
+ts = os.path.join(outdir, "transcript_timestamped.txt")
+if os.path.exists(ts):
+    md += ["## Transcript with timestamps", "", "```", open(ts).read().strip(), "```", ""]
+md += ["## Keyframes", ""]
+if frames:
+    md.append("%d frames in `frames/` (the filename embeds the source timestamp):" % len(frames))
+    md += ["- `frames/%s`  — t=%s" % (os.path.basename(f), ft(f)) for f in frames]
+else:
+    md.append("(no frames extracted)")
+open(os.path.join(outdir, "llm_context.md"), "w").write("\n".join(md) + "\n")
+PYEOF
+  else
+    { echo "URL: $url"; } > "$outdir/metadata.txt"
+    { echo "# Instagram reel -> text"; echo; echo "Source: $url"; echo;
+      echo "## Transcript"; echo; cat "$outdir/transcript.txt" 2>/dev/null;
+    } > "$outdir/llm_context.md"
+  fi
+
+  # tidy intermediates; keep the useful artifacts
+  rm -f "$outdir/audio.wav" "$outdir/video.info.json" "$outdir/dl.log" 2>/dev/null
+  if [ "$KEEP_VIDEO" = "0" ]; then rm -f "$outdir"/video.* 2>/dev/null; fi
+}
+
+success_message() {
+  local abs; abs="$(cd "$outdir" 2>/dev/null && pwd || echo "$outdir")"
+  echo
+  ok "Done -> $abs"
+  printf '%s  Contents:%s transcript.txt, frames/ (%s), llm_context.md, metadata.txt\n' "$C_D" "$C_0" "$FRAME_COUNT"
+  echo
+  printf '%sPaste this to your LLM (and attach llm_context.md + the frames/ images):%s\n' "$C_B" "$C_0"
+  cat <<EOF
+  "Here is an Instagram reel converted to text. transcript.txt is the spoken
+   audio; the images in frames/ are sampled keyframes (each filename includes
+   its timestamp) showing on-screen text and visuals. Summarize and analyze the
+   reel's content."
+EOF
+}
+
+# ---- self-test (no Instagram) ----------------------------------------------
+selftest() {
+  need_ffmpeg
+  command -v say >/dev/null 2>&1 || die "macOS 'say' not found (needed for self-test)."
+  command -v whisperkit-cli >/dev/null 2>&1 || warn "whisperkit-cli missing — self-test will exercise the whisper.cpp fallback."
+
+  local tmp; tmp="$(mktemp -d)"
+  outdir="$OUT_BASE/reel2text_selftest_$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$outdir/frames"
+  log "Self-test: generating a 6 s clip with speech + 3 distinct scenes (no Instagram)…"
+  say -o "$tmp/voice.aiff" \
+    "This is a reel to text self test. Scene one. Scene two. Scene three." \
+    || die "say failed"
+  ffmpeg -nostdin -y \
+    -f lavfi -i "testsrc2=s=540x960:d=2:r=30" \
+    -f lavfi -i "smptebars=s=540x960:d=2:r=30" \
+    -f lavfi -i "rgbtestsrc=s=540x960:d=2:r=30" \
+    -i "$tmp/voice.aiff" \
+    -filter_complex "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]" \
+    -map "[v]" -map 3:a -shortest -pix_fmt yuv420p "$outdir/video.mp4" >/dev/null 2>&1 \
+    || die "ffmpeg failed to build the self-test clip"
+  video="$outdir/video.mp4"
+  url="(self-test synthetic clip)"
+  rm -rf "$tmp"
+
+  extract_audio
+  transcribe
+  extract_frames
+  write_outputs
+
+  echo
+  local t fails=0
+  t="$(cat "$outdir/transcript.txt" 2>/dev/null)"
+  if [ -n "$t" ] && ! printf '%s' "$t" | grep -qiE 'unavailable|failed|no audio'; then
+    ok "Transcription OK: \"$t\""
+  else
+    err "Transcription produced no usable text."; fails=$((fails+1))
+  fi
+  if [ "$FRAME_COUNT" -ge 2 ]; then ok "Keyframes OK: $FRAME_COUNT extracted"; else err "Expected >=2 keyframes, got $FRAME_COUNT"; fails=$((fails+1)); fi
+  [ -s "$outdir/llm_context.md" ] && ok "llm_context.md written" || { err "llm_context.md missing"; fails=$((fails+1)); }
+  echo
+  if [ "$fails" -eq 0 ]; then ok "SELF-TEST PASSED -> $outdir"; return 0
+  else err "SELF-TEST FAILED ($fails issue(s)) -> $outdir"; return 1; fi
+}
+
+# ---- main -------------------------------------------------------------------
+main() {
+  [ "$#" -ge 1 ] || { usage; exit 1; }
+  case "$1" in
+    -h|--help)    usage; exit 0 ;;
+    --version)    echo "reel2text $VERSION"; exit 0 ;;
+    --selftest)   selftest; exit $? ;;
+  esac
+
+  url="$1"
+  printf '%s' "$url" | grep -qiE 'instagram\.com' || die "That doesn't look like an Instagram URL: $url"
+
+  local shortcode="reel"
+  if [[ "$url" =~ /(reel|reels|p|tv)/([A-Za-z0-9_-]+) ]]; then shortcode="${BASH_REMATCH[2]}"; fi
+
+  need_ffmpeg
+  ensure_ytdlp
+  outdir="$OUT_BASE/reel_$(date +%Y%m%d-%H%M%S)_${shortcode}"
+  mkdir -p "$outdir/frames" || die "Cannot create output dir: $outdir"
+
+  download_reel
+  extract_audio
+  transcribe
+  extract_frames
+  write_outputs
+  success_message
+}
+
+main "$@"
